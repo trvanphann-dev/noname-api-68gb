@@ -28,6 +28,8 @@ Luu y: tool dung dung protocol cua client (pomelo + protobuf), tai khoan cua ban
 """
 import argparse, base64, json, os, random, re, sqlite3, struct, sys, threading
 import time, zlib
+import hashlib, math
+from datetime import datetime, timedelta, timezone
 import urllib.request
 
 try:
@@ -662,6 +664,87 @@ def predict_next(records):
 
 
 # ======================================================================
+# Prediction model for the two new endpoints (independent of predict_next)
+# ======================================================================
+def prediction_signal(alias, state, next_round):
+    # Bayesian uses every recorded outcome; the pattern rules need only the tail.
+    seq = [1 if c == "t" else 0 for c in state["tail"]]
+    n = state["tai"] + state["xiu"]
+    p_bayes = (1 + state["tai"]) / (2 + n)
+    hmm = 0
+    if len(seq) >= 8:
+        last = seq[-1]
+        streak = 0
+        for x in reversed(seq):
+            if x != last:
+                break
+            streak += 1
+        h = 0.0
+        if streak >= 4:
+            h += min(1.2, streak * 0.25)
+        if seq[-6:] in ([1, 0, 1, 0, 1, 0], [0, 1, 0, 1, 0, 1]):
+            h -= 1.0
+        if seq[-7:-1].count(last) <= 2:
+            h -= 0.8
+        if len(set(seq[-6:])) == 2 and streak <= 2:
+            h *= 0.5
+        hmm = 1 if h > 0.4 else (-1 if h < -0.4 else 0)
+
+    if alias == "md5":
+        # Hash the ID of the predicted round, NOT its unknown future MD5 key.
+        h = hashlib.md5(str(next_round).encode("utf-8")).hexdigest()
+        third = 1.0 if int(h[-1], 16) < 8 else -1.0
+        if n > 40:
+            third *= 0.4
+    else:
+        # First-order Markov, Laplace smoothing; no MD5 on the green table.
+        # Estimate P(TAI | last outcome) from observed consecutive transitions.
+        last = state["tail"][-1]
+        counts = state["transitions"][last]
+        p_markov = (1 + counts["t"]) / (2 + counts["t"] + counts["x"])
+        third = 2 * p_markov - 1
+
+    w = min(1.5, max(0.3, state["bandit"]))
+    # All three models receive the same W/L update in the supplied algorithm.
+    if n < 25:
+        score = (p_bayes - 0.5) * 4 + hmm * 3 + third * 2
+    else:
+        score = (p_bayes - 0.5) * 6 * w + hmm * 2 * w + third * w
+    prob = 1 / (1 + math.exp(-score))
+    recent = seq[-30:]
+    p = sum(recent) / len(recent)
+    entropy = -(p * math.log2(p) + (1 - p) * math.log2(1 - p)) if 0 < p < 1 else 0.0
+    return {"round": next_round, "side": "t" if prob >= 0.5 else "x",
+            "confidence": round(min(95, 50 + abs(score) * 18), 2),
+            "caution": n >= 25 and entropy > 0.92}
+
+
+def new_prediction_state():
+    return {"last": None, "tai": 0, "xiu": 0, "tail": "", "bandit": 0.0,
+            "transitions": {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}},
+            "pending": None}
+
+
+def prediction_observe(alias, state, rnd, symbol):
+    # Never settle a prediction with a different round or count a duplicate.
+    last = state["last"]
+    if last is not None and rnd <= last:
+        return
+    pending = state["pending"]
+    if pending and pending["round"] == rnd:
+        state["bandit"] = state["bandit"] * 0.95 + (0.15 if pending["side"] == symbol else -0.20)
+    if last is not None and rnd == last + 1 and state["tail"]:
+        state["transitions"][state["tail"][-1]][symbol] += 1
+    elif last is not None:
+        # Missing rounds must not create a fake consecutive pattern.
+        state["tail"] = ""
+    state["tai" if symbol == "t" else "xiu"] += 1
+    state["tail"] = (state["tail"] + symbol)[-30:]
+    state["last"] = rnd
+    state["pending"] = prediction_signal(alias, state, rnd + 1)
+
+
+# ======================================================================
 # store
 # ======================================================================
 class Store(object):
@@ -674,7 +757,67 @@ class Store(object):
             triple INTEGER, md5 TEXT, ts INTEGER, PRIMARY KEY(game, round))""")
         self.conn.execute("""CREATE TABLE IF NOT EXISTS hist(
             game TEXT PRIMARY KEY, fetched INTEGER, payload TEXT)""")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS prediction_history(
+            game TEXT, round INTEGER, symbol TEXT NOT NULL CHECK(symbol IN ('t','x')),
+            PRIMARY KEY(game, round))""")
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS prediction_state(
+            game TEXT PRIMARY KEY, payload TEXT NOT NULL)""")
         self.conn.commit()
+
+    def sync_prediction(self, game):
+        """Update once per round, under the existing SQLite lock; no network calls."""
+        with self.lock, self.conn:
+            saved = self.conn.execute("SELECT payload FROM prediction_state WHERE game=?", (game,)).fetchone()
+            state = json.loads(saved[0]) if saved else new_prediction_state()
+            last = state["last"]
+            rows = self.conn.execute(
+                "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=?"
+                " AND round IS NOT NULL AND round>0 AND result IN ('TÀI','XỈU')"
+                " AND (? IS NULL OR round>?) ORDER BY round ASC", (game, last, last)).fetchall()
+            if rows:
+                samples = {r[0]: "t" if r[3] == "TÀI" else "x" for r in rows}
+                # The old history API contains dice but no round IDs. Bootstrap only
+                # when a unique alignment can be found against recorded live dice.
+                # Do not infer any result newer than the latest confirmed live round.
+                if not saved:
+                    cached = self.conn.execute("SELECT payload FROM hist WHERE game=?", (game,)).fetchone()
+                    hist = json.loads(cached[0]) if cached else []
+                    if hist:
+                        known = {r[0]: tuple(json.loads(r[1])) for r in rows}
+                        anchor = rows[-1][0]
+                        candidates = []
+                        for i, dice in enumerate(hist):
+                            if tuple(dice) != known[anchor]:
+                                continue
+                            base = anchor + i
+                            overlap = [(rnd, hist[base-rnd]) for rnd in known if 0 <= base-rnd < len(hist)]
+                            if all(known[rnd] == tuple(d) for rnd, d in overlap):
+                                candidates.append((len(overlap), base))
+                        if candidates:
+                            best = max(x[0] for x in candidates)
+                            bases = [b for count, b in candidates if count == best]
+                            # One live round is allowed only when its dice match uniquely.
+                            if len(bases) == 1:
+                                base = bases[0]
+                                for i, dice in enumerate(hist):
+                                    rnd = base - i
+                                    if 0 < rnd <= anchor and len(dice) == 3 and all(isinstance(d, int) and 1 <= d <= 6 for d in dice):
+                                        samples.setdefault(rnd, "t" if sum(dice) >= 11 else "x")
+                for rnd, symbol in sorted(samples.items()):
+                    self.conn.execute("INSERT OR IGNORE INTO prediction_history(game,round,symbol) VALUES(?,?,?)",
+                                      (game, rnd, symbol))
+                    prediction_observe(game, state, rnd, symbol)
+                self.conn.execute("REPLACE INTO prediction_state(game,payload) VALUES(?,?)",
+                                  (game, json.dumps(state)))
+            # Return only a round with a real live ID and dice, not a guessed ID.
+            row = self.conn.execute(
+                "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=? AND round=?",
+                (game, state["last"])).fetchone()
+            if not row:
+                return None, None
+            rec = {"round": row[0], "dice": json.loads(row[1]), "total": row[2],
+                   "result": row[3], "md5": row[5], "ts": row[6]}
+            return rec, state["pending"]
 
     def add(self, rec):
         if rec.get("round") is None:
@@ -757,6 +900,11 @@ class Engine(object):
             return
         rec = to_record(alias, dice, round_no=d.get("gamePlayNum"), md5=d.get("md5Key"))
         is_new = self.store.add(rec)
+        # Model updates even when nobody is calling the prediction endpoints.
+        try:
+            self.store.sync_prediction(alias)
+        except Exception as e:
+            self.log("prediction %s loi: %s" % (alias, e))
         with self.lock:
             self.latest[alias] = rec
             self.last_push[alias] = rec["ts"]
@@ -925,6 +1073,23 @@ class Api(object):
         d["uptime"] = vn_iso(last or (rec or {}).get("ts"))
         return d
 
+    def prediction_api(self, alias):
+        rec, pred = self.engine.store.sync_prediction(alias)
+        rec = rec or {}
+        st, last = self._status(alias)
+        d = {"id": self.api_id, "phienhientai": rec.get("round"),
+             "ketqua": ("tai" if rec["result"] == "TÀI" else "xiu") if rec else None,
+             "xucxac": rec.get("dice", []), "tong": rec.get("total")}
+        if alias == "md5":
+            d["md5"] = rec.get("md5")
+        d.update({"dudoanphien": pred["round"] if pred else None,
+                  "dudoan": ("tai" if pred["side"] == "t" else "xiu") if pred else None,
+                  "dotincay": ("%.2f%%" % pred["confidence"]) if pred else None,
+                  "trangthai": st,
+                  "uptime": datetime.fromtimestamp(last or rec["ts"], timezone(timedelta(hours=7))).isoformat(timespec="milliseconds")
+                            if last or rec.get("ts") else None})
+        return d
+
     def history_full(self, alias, limit=50):
         items = self._hist_fresh(alias) or []
         # suy so phien: khop chuoi xuc xac voi cac phien da bat duoc (server lag vai phien)
@@ -1062,6 +1227,10 @@ class Api(object):
                 if p in ("/", "/index.html"):
                     return self._html(DASHBOARD)
                 # ---- endpoint kieu 68gb ----
+                if p == "/api/dudoanbando":
+                    return self._json(api.prediction_api("md5"))
+                if p == "/api/dudoanbanxanh":
+                    return self._json(api.prediction_api("hu"))
                 if p == "/api/68gbbando":
                     return self._json(api.game_api("md5"))
                 if p == "/api/68gbbanxanh":
@@ -1123,6 +1292,7 @@ class Api(object):
                 if p == "/api/stream":
                     return self._stream(game)
                 return self._json({"error": "not found", "paths": [
+                    "/api/dudoanbando", "/api/dudoanbanxanh",
                     "/api/68gbbando", "/api/68gbbanxanh",
                     "/api/historyfullbando", "/api/historyfullbanxanh",
                     "/api/68gbstatus", "/api/predict?game=hu|md5",
@@ -1319,6 +1489,10 @@ footer{margin-top:30px;color:#5d7288;font-size:11.5px;text-align:center;line-hei
 
   <h2 class="section">API endpoints</h2>
   <div class="api-grid">
+    <div class="ep"><button class="copy" data-p="/api/dudoanbando">copy</button>
+      <code><span class="ver">GET</span>/api/dudoanbando</code><p>Dự đoán phiên tiếp theo bàn đỏ (MD5)</p></div>
+    <div class="ep"><button class="copy" data-p="/api/dudoanbanxanh">copy</button>
+      <code><span class="ver">GET</span>/api/dudoanbanxanh</code><p>Dự đoán phiên tiếp theo bàn xanh (Markov)</p></div>
     <div class="ep"><button class="copy" data-p="/api/68gbbando">copy</button>
       <code><span class="ver">GET</span>/api/68gbbando</code><p>Kết quả mới nhất bàn MD5 (kèm md5)</p></div>
     <div class="ep"><button class="copy" data-p="/api/68gbbanxanh">copy</button>
