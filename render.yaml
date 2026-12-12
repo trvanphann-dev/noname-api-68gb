@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: non
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: G68_PHONE
+        sync: false
+      - key: G68_PASSWORD
+        sync: false
+      - key: G68_GAME
+        value: all
