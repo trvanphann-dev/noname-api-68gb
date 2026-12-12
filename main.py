@@ -669,8 +669,10 @@ def predict_next(records):
 def prediction_signal(alias, state, next_round):
     # Bayesian uses every recorded outcome; the pattern rules need only the tail.
     seq = [1 if c == "t" else 0 for c in state["tail"]]
-    n = state["tai"] + state["xiu"]
-    p_bayes = (1 + state["tai"]) / (2 + n)
+    # Bayesian retains lifetime counts, just like bot.pylc after history reset.
+    total = state["tai"] + state["xiu"]
+    n = state.get("history_n", total)
+    p_bayes = (1 + state["tai"]) / (2 + total)
     hmm = 0
     if len(seq) >= 8:
         last = seq[-1]
@@ -722,26 +724,57 @@ def prediction_signal(alias, state, next_round):
 def new_prediction_state():
     return {"last": None, "tai": 0, "xiu": 0, "tail": "", "bandit": 0.0,
             "transitions": {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}},
-            "pending": None}
+            "pending": None, "history_n": 0, "caution_results": [],
+            "needs_refill": False}
 
 
 def prediction_observe(alias, state, rnd, symbol):
     # Never settle a prediction with a different round or count a duplicate.
     last = state["last"]
     if last is not None and rnd <= last:
-        return
+        return False
+    # Migrate existing prediction_state JSON without discarding stored models.
+    state.setdefault("history_n", state["tai"] + state["xiu"])
+    caution_results = state.setdefault("caution_results", [])
+    # During a refill, count new live outcomes once, but do not issue or
+    # settle forecasts until the fresh server history is installed.
+    if state.get("needs_refill", False):
+        state["tai" if symbol == "t" else "xiu"] += 1
+        state["last"] = rnd
+        return False
+    reset = False
     pending = state["pending"]
     if pending and pending["round"] == rnd:
-        state["bandit"] = state["bandit"] * 0.95 + (0.15 if pending["side"] == symbol else -0.20)
+        win = pending["side"] == symbol
+        state["bandit"] = state["bandit"] * 0.95 + (0.15 if win else -0.20)
+        # bot.pylc: only settle predictions that were marked caution.
+        if pending.get("caution", False):
+            caution_results.append(int(win))
+            del caution_results[:-10]
+            if len(caution_results) == 10:
+                wins = sum(caution_results)
+                reset = (10 - wins) >= 8
     if last is not None and rnd == last + 1 and state["tail"]:
         state["transitions"][state["tail"][-1]][symbol] += 1
     elif last is not None:
         # Missing rounds must not create a fake consecutive pattern.
         state["tail"] = ""
     state["tai" if symbol == "t" else "xiu"] += 1
+    state["history_n"] += 1
     state["tail"] = (state["tail"] + symbol)[-30:]
     state["last"] = rnd
-    state["pending"] = prediction_signal(alias, state, rnd + 1)
+    if reset:
+        # Keep lifetime Bayesian/Bandit state and the live round watermark.
+        # Rebuild only the prediction history from a fresh server response.
+        state["history_n"] = 0
+        state["tail"] = ""
+        state["transitions"] = {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}}
+        state["caution_results"] = []
+        state["pending"] = None
+        state["needs_refill"] = True
+    else:
+        state["pending"] = prediction_signal(alias, state, rnd + 1)
+    return reset
 
 
 # ======================================================================
@@ -763,61 +796,210 @@ class Store(object):
         self.conn.execute("""CREATE TABLE IF NOT EXISTS prediction_state(
             game TEXT PRIMARY KEY, payload TEXT NOT NULL)""")
         self.conn.commit()
+        self.pstate = {}       # game -> state dict (ban trong bo nho, khoi doc/ghi JSON moi request)
+        self.pred_cache = {}   # game -> (rec, pending)
+
+    def _pstate_get(self, game):
+        st = self.pstate.get(game)
+        if st is None:
+            saved = self.conn.execute("SELECT payload FROM prediction_state WHERE game=?", (game,)).fetchone()
+            st = json.loads(saved[0]) if saved else new_prediction_state()
+            self.pstate[game] = st
+        return st
+
+    def prediction_snapshot(self, game):
+        return self.pred_cache.get(game)
 
     def sync_prediction(self, game):
-        """Update once per round, under the existing SQLite lock; no network calls."""
-        with self.lock, self.conn:
+        """Update once per round, under the existing SQLite lock; no network calls.
+
+        Goi y: co cache trong bo nho -> request thuong chi doc cache, KHONG mo
+        transaction SQLite (truoc day moi request deu REPLACE state => nghen DB,
+        day la ly do endpoint bi do/cham hon trang chu).
+        """
+        st = self.pstate.get(game)
+        last = st["last"] if st else None
+        with self.lock:
+            probe = self.conn.execute(
+                "SELECT 1 FROM live WHERE game=? AND round IS NOT NULL AND round>?"
+                " AND result IN ('TÀI','XỈU') LIMIT 1",
+                (game, last if last is not None else -1)).fetchone()
+            if not probe and game in self.pred_cache:
+                return self.pred_cache[game]
             saved = self.conn.execute("SELECT payload FROM prediction_state WHERE game=?", (game,)).fetchone()
-            state = json.loads(saved[0]) if saved else new_prediction_state()
+            state = st if st is not None else (json.loads(saved[0]) if saved else new_prediction_state())
+            self.pstate[game] = state
             last = state["last"]
-            rows = self.conn.execute(
-                "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=?"
-                " AND round IS NOT NULL AND round>0 AND result IN ('TÀI','XỈU')"
-                " AND (? IS NULL OR round>?) ORDER BY round ASC", (game, last, last)).fetchall()
-            if rows:
-                samples = {r[0]: "t" if r[3] == "TÀI" else "x" for r in rows}
-                # The old history API contains dice but no round IDs. Bootstrap only
-                # when a unique alignment can be found against recorded live dice.
-                # Do not infer any result newer than the latest confirmed live round.
-                if not saved:
-                    cached = self.conn.execute("SELECT payload FROM hist WHERE game=?", (game,)).fetchone()
-                    hist = json.loads(cached[0]) if cached else []
-                    if hist:
-                        known = {r[0]: tuple(json.loads(r[1])) for r in rows}
-                        anchor = rows[-1][0]
-                        candidates = []
-                        for i, dice in enumerate(hist):
-                            if tuple(dice) != known[anchor]:
-                                continue
-                            base = anchor + i
-                            overlap = [(rnd, hist[base-rnd]) for rnd in known if 0 <= base-rnd < len(hist)]
-                            if all(known[rnd] == tuple(d) for rnd, d in overlap):
-                                candidates.append((len(overlap), base))
-                        if candidates:
-                            best = max(x[0] for x in candidates)
-                            bases = [b for count, b in candidates if count == best]
-                            # One live round is allowed only when its dice match uniquely.
-                            if len(bases) == 1:
-                                base = bases[0]
-                                for i, dice in enumerate(hist):
-                                    rnd = base - i
-                                    if 0 < rnd <= anchor and len(dice) == 3 and all(isinstance(d, int) and 1 <= d <= 6 for d in dice):
-                                        samples.setdefault(rnd, "t" if sum(dice) >= 11 else "x")
-                for rnd, symbol in sorted(samples.items()):
-                    self.conn.execute("INSERT OR IGNORE INTO prediction_history(game,round,symbol) VALUES(?,?,?)",
-                                      (game, rnd, symbol))
-                    prediction_observe(game, state, rnd, symbol)
-                self.conn.execute("REPLACE INTO prediction_state(game,payload) VALUES(?,?)",
-                                  (game, json.dumps(state)))
+            with self.conn:
+                rows = self.conn.execute(
+                    "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=?"
+                    " AND round IS NOT NULL AND round>0 AND result IN ('TÀI','XỈU')"
+                    " AND (? IS NULL OR round>?) ORDER BY round ASC", (game, last, last)).fetchall()
+                if rows:
+                    samples = {r[0]: "t" if r[3] == "TÀI" else "x" for r in rows}
+                    # The old history API contains dice but no round IDs. Bootstrap only
+                    # when a unique alignment can be found against recorded live dice.
+                    # Do not infer any result newer than the latest confirmed live round.
+                    if not saved:
+                        cached = self.conn.execute("SELECT payload FROM hist WHERE game=?", (game,)).fetchone()
+                        hist = json.loads(cached[0]) if cached else []
+                        if hist:
+                            known = {r[0]: tuple(json.loads(r[1])) for r in rows}
+                            anchor = rows[-1][0]
+                            candidates = []
+                            for i, dice in enumerate(hist):
+                                if tuple(dice) != known[anchor]:
+                                    continue
+                                base = anchor + i
+                                overlap = [(rnd, hist[base-rnd]) for rnd in known if 0 <= base-rnd < len(hist)]
+                                if all(known[rnd] == tuple(d) for rnd, d in overlap):
+                                    candidates.append((len(overlap), base))
+                            if candidates:
+                                best = max(x[0] for x in candidates)
+                                bases = [b for count, b in candidates if count == best]
+                                # One live round is allowed only when its dice match uniquely.
+                                if len(bases) == 1:
+                                    base = bases[0]
+                                    for i, dice in enumerate(hist):
+                                        rnd = base - i
+                                        if 0 < rnd <= anchor and len(dice) == 3 and all(isinstance(d, int) and 1 <= d <= 6 for d in dice):
+                                            samples.setdefault(rnd, "t" if sum(dice) >= 11 else "x")
+                    for rnd, symbol in sorted(samples.items()):
+                        if not state.get("needs_refill", False):
+                            self.conn.execute("INSERT OR IGNORE INTO prediction_history(game,round,symbol) VALUES(?,?,?)",
+                                              (game, rnd, symbol))
+                        if prediction_observe(game, state, rnd, symbol):
+                            # Only the selected table's prediction history; never
+                            # delete live/hist or the other table. In the same
+                            # transaction as the updated prediction state.
+                            self.conn.execute("DELETE FROM prediction_history WHERE game=?", (game,))
+                    self.conn.execute("REPLACE INTO prediction_state(game,payload) VALUES(?,?)",
+                                      (game, json.dumps(state)))
             # Return only a round with a real live ID and dice, not a guessed ID.
             row = self.conn.execute(
                 "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=? AND round=?",
                 (game, state["last"])).fetchone()
             if not row:
-                return None, None
+                # state co the tro toi phien khong con trong live (DB moi / doi may)
+                # -> lay phien moi nhat that, khong tra rong lam API "dung hinh".
+                row = self.conn.execute(
+                    "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=?"
+                    " AND round IS NOT NULL AND round>0 ORDER BY round DESC LIMIT 1", (game,)).fetchone()
+            if not row:
+                return self.pred_cache.get(game, (None, None))
             rec = {"round": row[0], "dice": json.loads(row[1]), "total": row[2],
                    "result": row[3], "md5": row[5], "ts": row[6]}
-            return rec, state["pending"]
+            out = (rec, state.get("pending"))
+            self.pred_cache[game] = out
+            return out
+
+    def prediction_needs_refill(self, game):
+        if game in self.pstate:
+            return bool(self.pstate[game].get("needs_refill", False))
+        with self.lock:
+            row = self.conn.execute("SELECT payload FROM prediction_state WHERE game=?", (game,)).fetchone()
+            return bool(row and json.loads(row[0]).get("needs_refill", False))
+
+    def rebuild_from_live(self, game, limit=200):
+        """Go khoi trang thai 'needs_refill' bi ket: dung chinh cac phien that trong
+        live (da xac nhan) de dung lai tail/transitions, giu nguyen counts + bandit."""
+        with self.lock, self.conn:
+            state = self._pstate_get(game)
+            rows = self.conn.execute(
+                "SELECT round,result FROM live WHERE game=? AND round>0 AND result IN ('TÀI','XỈU')"
+                " ORDER BY round DESC LIMIT ?", (game, limit)).fetchall()
+            if not rows:
+                return False
+            seq = [(r, "t" if res == "TÀI" else "x") for r, res in reversed(rows)]
+            tail = "".join(s for _, s in seq)
+            transitions = {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}}
+            for a, b in zip(tail, tail[1:]):
+                transitions[a][b] += 1
+            last = seq[-1][0]
+            state.update({"history_n": len(tail), "tail": tail[-30:],
+                          "transitions": transitions, "needs_refill": False,
+                          "caution_results": [], "last": last})
+            state["pending"] = prediction_signal(game, state, last + 1)
+            self.conn.execute("DELETE FROM prediction_history WHERE game=?", (game,))
+            self.conn.executemany("INSERT INTO prediction_history(game,round,symbol) VALUES(?,?,?)",
+                                  [(game, r, s) for r, s in seq[-120:]])
+            self.conn.execute("REPLACE INTO prediction_state(game,payload) VALUES(?,?)",
+                              (game, json.dumps(state)))
+            self.pred_cache.pop(game, None)
+            return True
+
+    def refill_prediction(self, game, items):
+        """Install fresh server history without replaying wins or Bayes counts.
+
+        Server history is newest-first and has no IDs; verify alignment against
+        real live records, and never invent a result beyond the live watermark.
+        """
+        if not items:
+            return False
+        def valid(d):
+            return isinstance(d, (list, tuple)) and len(d) == 3 and all(
+                isinstance(x, int) and 1 <= x <= 6 for x in d)
+        if not all(valid(d) for d in items):
+            return False
+        # Catch up on any live results already saved while the request ran.
+        self.sync_prediction(game)
+        with self.lock, self.conn:
+            state = self._pstate_get(game)
+            if not state.get("needs_refill", False):
+                return False
+            last = state["last"]
+            rows = self.conn.execute(
+                "SELECT round,dice,result FROM live WHERE game=? AND round<=?"
+                " AND result IN ('TÀI','XỈU') ORDER BY round DESC LIMIT ?",
+                (game, last, max(120, len(items) * 2))).fetchall()
+            known = {r: tuple(json.loads(d)) for r, d, _ in rows}
+            hist = [tuple(d) for d in items]
+            bases = {r + i for r, d in known.items() for i, h in enumerate(hist) if h == d}
+            candidates = []
+            for base in bases:
+                overlap = [(r, d) for r, d in known.items() if 0 <= base-r < len(hist)]
+                if overlap and all(hist[base-r] == d for r, d in overlap):
+                    candidates.append((len(overlap), base))
+            if not candidates:
+                return False
+            best = max(n for n, _ in candidates)
+            bases = [base for n, base in candidates if n == best]
+            if len(bases) != 1:
+                return False
+            base = bases[0]
+            samples = {base-i: "t" if sum(d) >= 11 else "x"
+                       for i, d in enumerate(hist) if 0 < base-i <= last}
+            if not samples:
+                return False
+            # Include confirmed newer live rounds if the server history lags.
+            newest_hist = max(samples)
+            samples.update({r: "t" if result == "TÀI" else "x"
+                            for r, _, result in rows if newest_hist < r <= last})
+            if last not in samples:
+                return False
+            first = last
+            while first-1 in samples:
+                first -= 1
+            seq = [(r, samples[r]) for r in range(first, last+1)]
+            # Do not mark the refill successful if the server history could not
+            # be joined to the current live sequence (or no server row survived).
+            if first > newest_hist:
+                return False
+            tail = "".join(symbol for _, symbol in seq)
+            transitions = {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}}
+            for a, b in zip(tail, tail[1:]):
+                transitions[a][b] += 1
+            state.update({"history_n": len(tail), "tail": tail[-30:],
+                          "transitions": transitions, "needs_refill": False,
+                          "caution_results": []})
+            state["pending"] = prediction_signal(game, state, last+1)
+            self.conn.execute("DELETE FROM prediction_history WHERE game=?", (game,))
+            self.conn.executemany("INSERT INTO prediction_history(game,round,symbol) VALUES(?,?,?)",
+                                  [(game, r, symbol) for r, symbol in seq])
+            self.conn.execute("REPLACE INTO prediction_state(game,payload) VALUES(?,?)",
+                              (game, json.dumps(state)))
+            self.pred_cache.pop(game, None)
+            return True
 
     def add(self, rec):
         if rec.get("round") is None:
@@ -888,6 +1070,8 @@ class Engine(object):
         self.last_push = {}     # alias -> ts cua lan nhan ket qua gan nhat
         self.lock = threading.Lock()
         self.last_hist_fetch = 0
+        self.prediction_refill_attempt = {}
+        self.prediction_refill_fails = {}
 
     # ---------- push handling ----------
     def on_push(self, route, payload):
@@ -957,6 +1141,38 @@ class Engine(object):
         self.last_hist_fetch = int(time.time())
         return out
 
+    def refill_reset_predictions(self):
+        # Called from the engine loop, never from the socket reader callback:
+        # fetch_history waits for a response handled by that reader.
+        for alias in self.aliases:
+            if not self.store.prediction_needs_refill(alias):
+                continue
+            if not self.cli or not self.cli.connected:
+                continue
+            now = time.monotonic()
+            if now - self.prediction_refill_attempt.get(alias, -100.0) < 5:
+                continue
+            self.prediction_refill_attempt[alias] = now
+            try:
+                items = self.cli.fetch_history(alias)
+                if items:
+                    self.store.save_hist(alias, items)
+                    if self.store.refill_prediction(alias, items):
+                        self.log("prediction %s: reset xong, da nap lai lich su server" % alias)
+                        self.prediction_refill_fails[alias] = 0
+                        continue
+                self.log("prediction %s: cho lich su server hop le" % alias)
+            except Exception as e:
+                self.log("prediction %s refill loi: %s" % (alias, e))
+            # Khong the ghep lich su server voi live sau nhieu lan -> dung lai tu
+            # cac phien that trong live de mo hinh khong bi ket vinh vien.
+            fails = self.prediction_refill_fails.get(alias, 0) + 1
+            self.prediction_refill_fails[alias] = fails
+            if fails >= 6:
+                if self.store.rebuild_from_live(alias):
+                    self.log("prediction %s: dung lai tu live (bo qua lich su server)" % alias)
+                    self.prediction_refill_fails[alias] = 0
+
     # ---------- main loop ----------
     def start(self):
         if websocket is None:
@@ -976,6 +1192,8 @@ class Engine(object):
                 backoff = 3
                 while self.cli.connected:
                     time.sleep(2)
+                    if self.cli.connected:
+                        self.refill_reset_predictions()
                     if self.cli.connected and time.time() - self.last_hist_fetch > 600:
                         self.fetch_all_history(force=False)
             except KeyboardInterrupt:
@@ -994,8 +1212,13 @@ class Api(object):
         self.engine = engine
         self.api_id = api_id
         self.online_window = float(online_window)
-        self.hist_cache = {}     # alias -> (ts, [dice...])
-        self.hist_ttl = 6
+        self.hist_cache = {}     # alias -> {"ts": float, "items": [dice...], "base": round|None}
+        self.hist_ttl = 3
+        self.hist_locks = {}     # alias -> threading.Lock (chi 1 thread duoc goi server)
+        self.hist_lock = threading.Lock()
+        self.latest_cache = {}   # alias -> (ts, rec)  -> moi endpoint doc chung 1 ket qua
+        self.latest_ttl = 0.8
+        self.snap_cache = None   # (ts, payload) cho /api/snapshot (nhieu nguoi poll 2s/lan)
         self.seen = {}           # alias -> [round, ts luc thay phien moi]
 
     # ---------- helper cho cac endpoint kieu 68gb ----------
@@ -1020,39 +1243,145 @@ class Api(object):
         online = bool(last) and (time.time() - float(last) <= self.online_window)
         return ("online" if online else "offline"), (last or None)
 
+    def _hist_lock_for(self, alias):
+        with self.hist_lock:
+            lk = self.hist_locks.get(alias)
+            if lk is None:
+                lk = threading.Lock()
+                self.hist_locks[alias] = lk
+            return lk
+
+    def _refresh_hist(self, alias, timeout=6, wait=False):
+        """Goi server lay 50 phien moi. Khong bao gio chay trong thread HTTP
+        (tru khi wait=True va chua co du lieu lan nao)."""
+        lk = self._hist_lock_for(alias)
+        if not lk.acquire(False):
+            if not wait:
+                return None
+            if not lk.acquire(timeout=timeout + 2):
+                return None
+        try:
+            cli = self.engine.cli
+            if cli is None or not getattr(cli, "connected", False):
+                return None
+            try:
+                items = cli.fetch_history(alias, timeout=timeout)
+            except Exception as e:
+                self.engine.log("history %s loi: %s" % (alias, e))
+                items = None
+            if items is not None:
+                self.engine.store.save_hist(alias, items)
+                self.hist_cache[alias] = {"ts": time.time(), "items": items, "base": None}
+                return items
+            return None
+        finally:
+            lk.release()
+
+    def _refresh_hist_async(self, alias):
+        lk = self._hist_lock_for(alias)
+        if lk.locked():
+            return
+        threading.Thread(target=self._refresh_hist, args=(alias,), daemon=True).start()
+
     def _hist_fresh(self, alias):
+        """Tra history da cache ngay lap tuc; viec lay tu server lam o thread nen."""
         now = time.time()
         c = self.hist_cache.get(alias)
-        if c and now - c[0] < self.hist_ttl:
-            return c[1]
-        items = None
-        cli = self.engine.cli
-        if cli is not None and getattr(cli, "connected", False):
-            try:
-                items = cli.fetch_history(alias)
-            except Exception:
-                items = None
+        if c and now - c["ts"] < self.hist_ttl:
+            return c["items"]
+        if c:
+            self._refresh_hist_async(alias)
+            return c["items"]
+        cached, _ = self.engine.store.get_hist(alias, 0)
+        if cached:
+            self.hist_cache[alias] = {"ts": now - self.hist_ttl, "items": cached, "base": None}
+            self._refresh_hist_async(alias)
+            return cached
+        items = self._refresh_hist(alias, timeout=4, wait=True)
         if items is None:
             cached, _ = self.engine.store.get_hist(alias, 0)
-            items = cached or (c[1] if c else []) or []
-        else:
-            self.engine.store.save_hist(alias, items)
-        self.hist_cache[alias] = (now, items)
+            items = cached or []
+        self.hist_cache[alias] = {"ts": time.time() if items else now,
+                                  "items": items, "base": None}
         return items
 
-    def _latest(self, alias):
+    def _round_base(self, alias, items):
+        """Suy so phien cua items[0] bang cach khop xuc xac voi cac phien da bat duoc."""
+        if not items:
+            return None
+        live = self.engine.store.live(alias, 120)
+        rmap = {}
+        for r in live:
+            rmap.setdefault(tuple(r["dice"]), r["round"])
+        if not live or not rmap:
+            return None
+        rmax = live[0]["round"]
+        cands = {}
+        for i, dice in enumerate(items[:50]):
+            rn = rmap.get(tuple(dice))
+            if rn is None:
+                continue
+            c = rn + i
+            if rmax - 5 <= c <= rmax + 120:
+                cands[c] = cands.get(c, 0) + 1
+        if not cands:
+            return None
+        best = max(cands.values())
+        known = sum(1 for d in items[:50] if tuple(d) in rmap)
+        if best < min(2, known):
+            return None
+        # Hoa diem -> chon so phien NHO nhat nhung khong nho hon phien live moi
+        # nhat: khong bao gio day so phien len cao hon thuc te (day chinh la ly do
+        # truoc day API bi lech/cham so voi trang chu).
+        top = [b for b, n in cands.items() if n == best]
+        valid = [b for b in top if b >= rmax]
+        return min(valid) if valid else min(top)
+
+    def _hist_state(self, alias):
+        """(items, base, ts) — 1 nguon duy nhat cho ca trang chu va API."""
+        now = time.time()
+        c = self.hist_cache.get(alias)
+        if c and c.get("base") is not None and now - c["ts"] < self.hist_ttl:
+            return c["items"], c["base"], c["ts"]
+        items = c["items"] if c else (self._hist_fresh(alias) or [])
+        base = self._round_base(alias, items)
+        ts = c["ts"] if c else now
+        self.hist_cache[alias] = {"ts": ts, "items": items, "base": base}
+        return items, base, ts
+
+    def _compute_latest(self, alias):
+        rec = None
+        items, base, _ = self._hist_state(alias)
+        if base is not None and items:
+            dice = items[0]
+            total, result, _triple = classify(dice)
+            if result is not None:
+                rec = to_record(alias, dice, round_no=base,
+                                md5=self.engine.store.md5_of(alias, base))
         lv = self.engine.store.live(alias, 1)
-        hd = (self.history_full(alias, 50).get("data") or [None])[0]
-        if hd and hd.get("phienhientai") and (
-                not lv or hd["phienhientai"] > lv[0]["round"]):
-            rec = to_record(alias, hd["xucxac"], round_no=hd["phienhientai"])
-            md5 = self.engine.store.md5_of(alias, hd["phienhientai"])
-            if md5:
-                rec["md5"] = md5
-            return rec
-        if lv:
-            return lv[0]
-        return to_record(alias, hd["xucxac"], round_no=hd.get("phienhientai")) if hd else None
+        if lv and (rec is None or lv[0]["round"] >= rec["round"]):
+            rec = lv[0]
+        return rec
+
+    def _latest(self, alias):
+        """Phien moi nhat — dung chung cho trang chu va tat ca API.
+
+        Uu tien ban trong bo nho cua Engine (vua nhan push), nen API cap nhat
+        cung luc voi trang chu, khong con canh API cham hon 1-2 phien.
+        """
+        now = time.time()
+        c = self.latest_cache.get(alias)
+        rec = c[1] if c else None
+        if rec is None or now - c[0] >= self.latest_ttl:
+            rec = self._compute_latest(alias)
+            self.latest_cache[alias] = (now, rec)
+        push = (getattr(self.engine, "latest", None) or {}).get(alias)
+        if push and (rec is None or (push.get("round") or 0) >= (rec.get("round") or 0)):
+            rec = push
+            self.latest_cache[alias] = (self.latest_cache.get(alias, (now, None))[0], rec)
+        if rec:
+            self._note(alias, rec.get("round"))
+        return rec
 
     def game_api(self, alias):
         rec = self._latest(alias)
@@ -1073,46 +1402,76 @@ class Api(object):
         d["uptime"] = vn_iso(last or (rec or {}).get("ts"))
         return d
 
+    def _seq_from(self, alias, items=None, base=None):
+        """Chuoi T/X tu cu -> moi, dung khi state mo hinh bi ket."""
+        live = self.engine.store.live(alias, 60)
+        seq = [("t" if r["result"] == "TÀI" else "x") for r in reversed(live)]
+        if base is not None and items:
+            s2 = []
+            for dice in reversed(items[:60]):
+                _t, r, _tr = classify(dice)
+                if r is not None:
+                    s2.append("t" if r == "TÀI" else "x")
+            if len(s2) >= len(seq):
+                return s2
+        return seq
+
+    def _fallback_pred(self, alias, next_round):
+        """Mo hinh bi ket (needs_refill / thieu phien) -> van tra du doan tu chuoi
+        that. Nho vay API khong bao gio tra null hay dung o phien cu."""
+        if next_round is None:
+            return None
+        items, base, _ = self._hist_state(alias)
+        seq = self._seq_from(alias, items, base)
+        if len(seq) < 2:
+            return None
+        st = new_prediction_state()
+        st["tai"] = seq.count("t")
+        st["xiu"] = seq.count("x")
+        st["history_n"] = len(seq)
+        st["tail"] = "".join(seq[-30:])
+        tr = {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}}
+        for a, b in zip(seq, seq[1:]):
+            tr[a][b] += 1
+        st["transitions"] = tr
+        try:
+            return prediction_signal(alias, st, next_round)
+        except Exception:
+            return None
+
     def prediction_api(self, alias):
         rec, pred = self.engine.store.sync_prediction(alias)
-        rec = rec or {}
+        latest = self._latest(alias) or rec or {}
         st, last = self._status(alias)
-        d = {"id": self.api_id, "phienhientai": rec.get("round"),
-             "ketqua": ("tai" if rec["result"] == "TÀI" else "xiu") if rec else None,
-             "xucxac": rec.get("dice", []), "tong": rec.get("total")}
+        cur = latest.get("round")
+        # Neu mo hinh da tinh toi phien sau (push vua ve truoc khi cache kip doi),
+        # bao dung phien do lam phien hien tai — khong de lech 2 phien.
+        if pred is not None and cur is not None and (pred.get("round") or 0) > cur + 1:
+            want = pred["round"] - 1
+            for r in self.engine.store.live(alias, 5):
+                if r["round"] == want:
+                    latest, cur = r, want
+                    break
+        # Luon bao phien moi nhat (cung nguon voi trang chu) va luon co du doan
+        # cho phien ke tiep — ke ca khi state mo hinh dang ket.
+        if cur is not None:
+            if pred is None or pred.get("round", 0) < cur + 1:
+                pred = self._fallback_pred(alias, cur + 1) or pred
+        d = {"id": self.api_id, "phienhientai": cur,
+             "ketqua": ("tai" if latest["result"] == "TÀI" else "xiu") if latest.get("result") else None,
+             "xucxac": latest.get("dice") or [], "tong": latest.get("total")}
         if alias == "md5":
-            d["md5"] = rec.get("md5")
+            d["md5"] = latest.get("md5")
         d.update({"dudoanphien": pred["round"] if pred else None,
                   "dudoan": ("tai" if pred["side"] == "t" else "xiu") if pred else None,
                   "dotincay": ("%.2f%%" % pred["confidence"]) if pred else None,
                   "trangthai": st,
-                  "uptime": datetime.fromtimestamp(last or rec["ts"], timezone(timedelta(hours=7))).isoformat(timespec="milliseconds")
-                            if last or rec.get("ts") else None})
+                  "uptime": vn_iso(last or latest.get("ts"))})
         return d
 
     def history_full(self, alias, limit=50):
-        items = self._hist_fresh(alias) or []
-        # suy so phien: khop chuoi xuc xac voi cac phien da bat duoc (server lag vai phien)
-        live = self.engine.store.live(alias, 120)
-        rmap = {}
-        for r in live:
-            rmap.setdefault(tuple(r["dice"]), r["round"])
-        base = None
-        if live and rmap:
-            rmax = live[0]["round"]
-            cands = {}
-            for i, dice in enumerate(items[:50]):
-                rn = rmap.get(tuple(dice))
-                if rn is None:
-                    continue
-                c = rn + i
-                if rmax - 5 <= c <= rmax + 120:
-                    cands[c] = cands.get(c, 0) + 1
-            if cands:
-                best, score = max(cands.items(), key=lambda kv: (kv[1], kv[0]))
-                known = sum(1 for d in items[:50] if tuple(d) in rmap)
-                if score >= min(2, known):
-                    base = best
+        items, base, _ts = self._hist_state(alias)
+        items = items or []
         data = []
         for i, dice in enumerate(items[:limit]):
             total, result, _ = classify(dice)
@@ -1151,10 +1510,15 @@ class Api(object):
 
     def snapshot(self):
         eng = self.engine
-        out = {"now": int(time.time()), "games": {}}
+        c = self.snap_cache
+        now = time.time()
+        if c and now - c[0] < 0.5:
+            return c[1]
+        out = {"now": int(now), "games": {}}
         for a in eng.aliases:
-            hist = self._hist_fresh(a) or []
-            at = int(self.hist_cache.get(a, (0, None))[0])
+            hist, _hbase, _hts = self._hist_state(a)
+            hist = hist or []
+            at = int(_hts)
             live = eng.store.live(a, 100)
             items = [to_record(a, d) for d in hist[:100]]
             base = items if len(items) >= 20 else (live if live else items)
@@ -1174,6 +1538,7 @@ class Api(object):
                 "uptime": vn_iso(last),
                 "updated": at,
             }
+        self.snap_cache = (now, out)
         return out
 
     def history(self, alias, limit):
@@ -1189,10 +1554,27 @@ class Api(object):
         return {"game": alias, "name": GAMES[alias]["name"], "count": len(recs),
                 "items": recs}
 
+    def _hist_loop(self, interval=2.5):
+        """Lay lich su 50 phien o thread nen -> request HTTP khong bao gio phai cho server."""
+        while True:
+            try:
+                for a in list(self.engine.aliases):
+                    cli = self.engine.cli
+                    if cli is None or not getattr(cli, "connected", False):
+                        continue
+                    c = self.hist_cache.get(a)
+                    if c and time.time() - c["ts"] < interval - 0.4:
+                        continue
+                    self._refresh_hist(a, timeout=6)
+            except Exception:
+                pass
+            time.sleep(interval)
+
     def start(self, port, host="0.0.0.0"):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from urllib.parse import urlparse, parse_qs
         api = self
+        threading.Thread(target=self._hist_loop, daemon=True).start()
 
         class H(BaseHTTPRequestHandler):
             def _json(self, obj, code=200):
