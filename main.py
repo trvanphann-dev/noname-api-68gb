@@ -796,6 +796,18 @@ def new_prediction_state():
             "needs_refill": False}
 
 
+def _reset_if_caution_limit(state):
+    # Chỉ tính 10 dự đoán "Lưu Ý" đã chấm của chính bàn này.
+    recent = state.get("caution_results", [])[-10:]
+    if state.get("needs_refill") or len(recent) < 10 or recent.count(0) < 7:
+        return False
+    # Giữ trọng số bandit, thống kê Bayes và mã phiên cuối.
+    state.update(history_n=0, tail="", caution_results=[], pending=None,
+                 transitions={"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}},
+                 needs_refill=True)
+    return True
+
+
 def prediction_observe(alias, state, rnd, symbol):
     # Never settle a prediction with a different round or count a duplicate.
     last = state["last"]
@@ -810,7 +822,6 @@ def prediction_observe(alias, state, rnd, symbol):
         state["tai" if symbol == "t" else "xiu"] += 1
         state["last"] = rnd
         return False
-    reset = False
     pending = state["pending"]
     if pending and pending["round"] == rnd:
         win = pending["side"] == symbol
@@ -819,9 +830,6 @@ def prediction_observe(alias, state, rnd, symbol):
         if pending.get("caution", False):
             caution_results.append(int(win))
             del caution_results[:-10]
-            if len(caution_results) == 10:
-                wins = sum(caution_results)
-                reset = (10 - wins) >= 8
     if last is not None and rnd == last + 1 and state["tail"]:
         state["transitions"][state["tail"][-1]][symbol] += 1
     elif last is not None:
@@ -831,18 +839,10 @@ def prediction_observe(alias, state, rnd, symbol):
     state["history_n"] += 1
     state["tail"] = (state["tail"] + symbol)[-30:]
     state["last"] = rnd
-    if reset:
-        # Keep lifetime Bayesian/Bandit state and the live round watermark.
-        # Rebuild only the prediction history from a fresh server response.
-        state["history_n"] = 0
-        state["tail"] = ""
-        state["transitions"] = {"t": {"t": 0, "x": 0}, "x": {"t": 0, "x": 0}}
-        state["caution_results"] = []
-        state["pending"] = None
-        state["needs_refill"] = True
-    else:
-        state["pending"] = prediction_signal(alias, state, rnd + 1)
-    return reset
+    if _reset_if_caution_limit(state):
+        return True
+    state["pending"] = prediction_signal(alias, state, rnd + 1)
+    return False
 
 
 # ======================================================================
@@ -872,6 +872,8 @@ class Store(object):
         with self.lock, self.conn:
             saved = self.conn.execute("SELECT payload FROM prediction_state WHERE game=?", (game,)).fetchone()
             state = json.loads(saved[0]) if saved else new_prediction_state()
+            # Bản cũ chỉ reset ở 8/10. Kiểm tra trước khi tay mới đẩy tay cũ ra.
+            reset = _reset_if_caution_limit(state)
             last = state["last"]
             rows = self.conn.execute(
                 "SELECT round,dice,total,result,triple,md5,ts FROM live WHERE game=?"
@@ -911,10 +913,10 @@ class Store(object):
                         self.conn.execute("INSERT OR IGNORE INTO prediction_history(game,round,symbol) VALUES(?,?,?)",
                                           (game, rnd, symbol))
                     if prediction_observe(game, state, rnd, symbol):
-                        # Only the selected table's prediction history; never
-                        # delete live/hist or the other table. In the same
-                        # transaction as the updated prediction state.
-                        self.conn.execute("DELETE FROM prediction_history WHERE game=?", (game,))
+                        reset = True
+            if reset:
+                self.conn.execute("DELETE FROM prediction_history WHERE game=?", (game,))
+            if rows or reset:
                 self.conn.execute("REPLACE INTO prediction_state(game,payload) VALUES(?,?)",
                                   (game, json.dumps(state)))
             # Return only a round with a real live ID and dice, not a guessed ID.
